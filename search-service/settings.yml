@@ -1,0 +1,24 @@
+# Settings for SearXNG, the search service used for web search. Decision 29 in DECISIONS.md explains the setup.
+# Only search engines that say they build no profiles, and Wikipedia.
+use_default_settings:
+  engines:
+    keep_only: [duckduckgo, startpage, mojeek, wikipedia]
+search:
+  safe_search: 1
+  formats: [json]
+server:
+  # Reachable from this computer only.
+  bind_address: "127.0.0.1"
+  port: 8888
+  # Replace with a random value before the first start.
+  secret_key: "REPLACE_ME"
+  limiter: false
+engines:
+  - name: duckduckgo
+    disabled: false
+  - name: startpage
+    disabled: false
+  - name: mojeek
+    disabled: false
+  - name: wikipedia
+    disabled: false
