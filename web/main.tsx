@@ -14,10 +14,12 @@ import { createModel } from "./askModel.ts";
 import { Chat } from "./Chat.tsx";
 import { createChatList, createHistory, loadOriginal, assistantOf, projectOf } from "./chatStore.ts";
 import { fileReader } from "./files.ts";
+import type { Model } from "./models.ts";
 import { ProjectProvider } from "./Projects.tsx";
 import "./style.css";
 
 function App() {
+  const selectedModel = useRef<Pick<Model, "ref" | "images">>({ ref: "" });
   const [problem, setProblem] = useState<string>();
   const [address, open] = useAddress();
   const chatList = useMemo(() => createChatList(setProblem, () => open({}), readAddress), []);
@@ -44,6 +46,7 @@ function App() {
       const model = useMemo(
         () =>
           createModel({
+            model: () => selectedModel.current,
             async load({ id, file }) {
               const chat = aui.threadListItem().getState().remoteId;
               // The browser still has files that were just uploaded, older ones come from the server.
@@ -64,7 +67,7 @@ function App() {
   return (
     <AssistantRuntimeProvider runtime={runtime}>
       <Home address={address} open={open}>
-        <Chat problem={problem} />
+        <Chat problem={problem} onModel={(model) => { selectedModel.current = model; }} />
       </Home>
     </AssistantRuntimeProvider>
   );

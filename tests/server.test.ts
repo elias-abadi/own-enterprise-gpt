@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, before, test } from "node:test";
-import { sent, start } from "./start.ts";
+import { sent, start, startProvider } from "./start.ts";
 
 let app: Awaited<ReturnType<typeof start>>;
 before(async () => void (app = await start()));
@@ -12,6 +12,12 @@ after(() => app.stop());
 
 const example = (name: string) => readFile(`tests/files/${name}`);
 const newChat = async (home = {}) => ((await (await app.call("POST", "/api/chats", home)).json()) as { id: string }).id;
+/** The events of an answer. */
+const read = async (response: Response) => {
+  const text = await response.text();
+  return response.ok ? text.trim().split("\n").map((line) => JSON.parse(line)) : [{ type: "refused", message: text }];
+};
+const textIn = (events: any[]) => events.map((event) => (event.type === "text" ? event.text : "")).join("");
 const ask = (content: string, more = {}) => app.call("POST", "/api/chat", { messages: [{ role: "user", content }], question: content, ...more });
 
 test("reads the usual files", async () => {
@@ -95,6 +101,28 @@ test("saves, finds, renames and deletes chats", async () => {
   assert.deepEqual(await (await app.call("POST", "/api/chats/search", { query: "giraffe" })).json(), []);
 });
 
+test("stores the parts of an answer and searches only what was answered", async () => {
+  const id = await newChat();
+  const answer = { parts: [{ type: "thinking", text: "Perhaps a zebra?" }, { type: "text", text: "It is an okapi." }], model: "test" };
+  const message = { id: "a1", parent: null, role: "assistant", text: "It is an okapi.", answer, state: "complete", files: [] };
+  assert.equal((await app.call("POST", `/api/chats/${id}/messages`, message)).status, 204);
+  const [stored]: any = await (await app.call("GET", `/api/chats/${id}/messages`)).json();
+  assert.deepEqual(stored.answer, answer);
+  const find = async (query: string) => ((await (await app.call("POST", "/api/chats/search", { query })).json()) as any[]).length;
+  assert.deepEqual([await find("okapi"), await find("zebra")], [1, 0]);
+  // Files are found by their title, also in old German answers, and the excerpt shows no tags.
+  for (const [word, text] of [["giraffa", '<document title="Giraffa">\nTall\n</document>'], ["nashorn", '<suche begriffe="x">[]</suche><dokument titel="Nashorn">\nGrau\n</dokument>']]) {
+    await app.call("POST", `/api/chats/${id}/messages`, { ...message, id: word, text, answer: null });
+    const [hit]: any = await (await app.call("POST", "/api/chats/search", { query: word })).json();
+    assert.match(hit.excerpt, new RegExp(`^${word} `, "i"));
+    assert.doesNotMatch(hit.excerpt, /[<>=]/);
+  }
+  assert.equal((await app.call("POST", `/api/chats/${id}/messages`, { ...message, id: "a2", answer: { parts: "nonsense" } })).status, 400);
+  for (const part of [{ type: "tool", id: "1", name: "search_web", state: "done", words: "" }, { type: "file" }, { type: "unknown" }]) {
+    assert.equal((await app.call("POST", `/api/chats/${id}/messages`, { ...message, id: "a3", answer: { parts: [part] } })).status, 400);
+  }
+});
+
 test("originals are encrypted and disappear with the chat", async () => {
   const id = await newChat();
   const secret = Buffer.from("strictly confidential content");
@@ -125,18 +153,23 @@ test("projects pass their instructions to the model and delete their chats with 
 /** Asks until the source is there, because the folder is read in the background after the start. */
 async function askKnowledge(server = app) {
   const question = "How many vacation days do I have?";
-  let answer = "";
-  for (let i = 0; i < 40 && !answer.includes("Working Hours and Vacation.md"); i++) {
+  let answer: any[] = [];
+  for (let i = 0; i < 40 && !JSON.stringify(answer).includes("Working Hours and Vacation.md"); i++) {
     await new Promise((resolve) => setTimeout(resolve, 250));
-    answer = await (await server.call("POST", "/api/chat", { messages: [{ role: "user", content: question }], question })).text();
+    answer = await read(await server.call("POST", "/api/chat", { messages: [{ role: "user", content: question }], question }));
   }
   return answer;
 }
 
 test("the model finds company knowledge and the answer contains the source", async () => {
   const answer = await askKnowledge();
-  assert.match(answer, /<search words="vacation days">.*Working Hours and Vacation\.md/);
-  assert.match(answer, /This is the answer\./);
+  const steps = answer.filter((event) => event.type === "tool");
+  assert.deepEqual(steps.map((step) => [step.state, step.words]), [["running", "vacation days"], ["done", "vacation days"]]);
+  assert.ok(steps[1].files.some((file: any) => file.name === "Working Hours and Vacation.md"));
+  assert.equal(textIn(answer), "This is the answer.");
+  assert.equal(answer.at(0).type, "model");
+  assert.equal(answer.at(-1).type, "done");
+  assert.match(JSON.stringify(sent.model.at(-1).messages), /"signature":"signed"/);
 });
 
 test("a company file that was unreadable once works after the next start", async () => {
@@ -148,7 +181,7 @@ test("a company file that was unreadable once works after the next start", async
   db.close();
   const second = await start({ DATA_DIR: folder });
   try {
-    assert.match(await askKnowledge(second), /Working Hours and Vacation\.md/);
+    assert.match(JSON.stringify(await askKnowledge(second)), /Working Hours and Vacation\.md/);
   } finally {
     await second.stop();
     await rm(folder, { recursive: true, force: true, maxRetries: 5 });
@@ -208,5 +241,148 @@ test("without setup there is neither web search nor company knowledge", async ()
     assert.equal((await bare.call("POST", "/api/chat", body)).status, 403);
   } finally {
     await bare.stop();
+  }
+});
+
+test("list model IDs once and isolate selections between requests", async () => {
+  const { connections } = await (await app.call("GET", "/api/models")).json();
+  assert.deepEqual(connections.map((c: any) => [c.id, c.label, c.removable, c.images]), [["default", "Local server", false, true]]);
+  assert.deepEqual((await (await app.call("GET", "/api/models/default")).json()).models.map((m: any) => m.ref), ["second-model", "test"]);
+  for (const model of [" ", 42, "a\nb", {}]) assert.equal((await ask("Hi", { model })).status, 400);
+  const question = "What is new? ".repeat(12);
+  await (await ask(question, { model: "alternate", web: [question] })).text();
+  assert.deepEqual(sent.model.slice(-2).map((m) => m.model), ["alternate", "alternate"]);
+  await (await ask("Another tab")).text();
+  assert.equal(sent.model.at(-1).model, "test");
+});
+
+test("plain chat works without a configured model name or function calls", async () => {
+  const plain = await start({ MODEL_NAME: "", MODEL_CONTEXT: "4096", MODEL_TOOLS: "false" });
+  try {
+    assert.equal((await (await plain.call("GET", "/api/models")).json()).connections[0].budget, 2048);
+    const body = { messages: [{ role: "user", content: "Hello" }] };
+    assert.equal((await plain.call("POST", "/api/chat", body)).status, 400);
+    const response = await plain.call("POST", "/api/chat", { ...body, model: "manual" });
+    assert.equal(textIn(await read(response)), "This is the answer.");
+    assert.equal(sent.model.at(-1).tools, undefined);
+    assert.doesNotMatch(sent.model.at(-1).messages[0].content, /matching tool|search_company_knowledge|In attached files/);
+  } finally {
+    await plain.stop();
+  }
+});
+
+test("a locked model cannot be switched, not even past the interface", async () => {
+  const locked = await start({ MODEL_LOCKED: "true" });
+  try {
+    const body = { messages: [{ role: "user", content: "Hello" }] };
+    assert.equal(textIn(await read(await locked.call("POST", "/api/chat", body))), "This is the answer.");
+    const before = sent.model.length;
+    for (const model of ["second-model", "download:Qwen3-0.6B"]) assert.equal((await locked.call("POST", "/api/chat", { ...body, model })).status, 403);
+    assert.equal(sent.model.length, before);
+    assert.equal((await locked.call("POST", "/api/connections", { url: "https://api.example.com/v1" })).status, 403);
+    assert.equal((await locked.call("POST", "/api/local/use", { id: "Qwen3-0.6B" })).status, 403);
+  } finally {
+    await locked.stop();
+  }
+});
+
+test("one-file mode never pretends a second model is available", async () => {
+  const single = await start({ LOCAL_GGUF_ACTIVE: "true" });
+  try {
+    assert.equal((await (await single.call("GET", "/api/info")).json()).singleFile, true);
+    const body = { messages: [{ role: "user", content: "Hi" }], model: "different" };
+    assert.equal((await single.call("POST", "/api/chat", body)).status, 400);
+  } finally {
+    await single.stop();
+  }
+});
+
+test("catalog actions only accept known model IDs and do not fall back to another server", async () => {
+  const data = await (await app.call("GET", "/api/local")).json();
+  assert.equal(data.models.length, 3);
+  assert.ok(data.models.every((m: { installed: boolean }) => !m.installed));
+  for (const id of ["../chats.db", "https://example.org/", "unknown"]) {
+    assert.equal((await app.call("POST", "/api/local/use", { id })).status, 400);
+    assert.equal((await app.call("POST", "/api/local/remove", { id })).status, 400);
+  }
+  const before = sent.model.length;
+  assert.equal((await ask("Hi", { model: "download:Qwen3-4B" })).status, 409);
+  assert.equal(sent.model.length, before);
+});
+
+test("a damaged chat reference never reaches the fixed server, and a model name alone is not a connection", async () => {
+  const before = sent.model.length;
+  assert.equal((await app.call("POST", "/api/chat", { model: "api:broken:test", messages: [{ role: "user", content: "Private" }] })).status, 409);
+  assert.equal(sent.model.length, before);
+  const lost = await start({ MODEL_URL: "" });
+  try {
+    assert.equal((await (await lost.call("GET", "/api/info")).json()).model, "");
+  } finally {
+    await lost.stop();
+  }
+});
+
+test("several connections side by side, each with its own key and abilities", async () => {
+  const provider = await startProvider();
+  // Without anything in .env, the app starts too.
+  const clean = await start({ MODEL_URL: "", MODEL_NAME: "", MODEL_IMAGES: "", KNOWLEDGE_DIR: "", WEB_SEARCH_URL: "" });
+  const url = provider.url + "/v1";
+  const list = async () => (await (await clean.call("GET", "/api/models")).json()).connections;
+  try {
+    assert.deepEqual(await list(), []);
+    const wrong = await clean.call("POST", "/api/connections", { name: "Cloud", url, key: "wrong" });
+    assert.equal(wrong.status, 422);
+    assert.match(await wrong.text(), /key was not accepted/);
+    for (const bad of ["ftp://x/v1", "nonsense", "http://api.example.com/v1", "https://user:pass@example.com/v1", "https://example.com/v1?key=1"]) {
+      assert.equal((await clean.call("POST", "/api/connections", { url: bad })).status, 400, bad);
+    }
+    assert.equal((await clean.call("POST", "/api/connections", new TextEncoder().encode(JSON.stringify({ url, key: "secret-key" })), "https://other.example")).status, 403);
+    assert.deepEqual(await list(), []);
+
+    const { id } = await (await clean.call("POST", "/api/connections", { name: "Cloud", url: url + "/", key: "secret-key" })).json();
+    assert.deepEqual((await list()).map((c: any) => [c.id, c.name]), [[id, "Cloud"]]);
+    const { models } = await (await clean.call("GET", `/api/models/${id}`)).json();
+    assert.deepEqual(models.map((m: any) => [m.id, m.budget, m.images]), [["big", 196000, true], ["text-only", 28000, false]]);
+    for (const path of ["/api/models", `/api/models/${id}`, "/api/info"]) assert.doesNotMatch(await (await clean.call("GET", path)).text(), /secret-key/);
+
+    const ask = (model: string) => clean.call("POST", "/api/chat", { model, messages: [{ role: "user", content: "Hello" }] });
+    const before = sent.model.length;
+    const answer = await read(await ask(`api:${id}:big`));
+    assert.equal(textIn(answer), "Answer from big.");
+    assert.deepEqual(answer[0], { type: "model", name: "big" });
+    assert.ok(provider.received.at(-1)!.body.tools);
+    // The provider refuses tools for this one, so the question is asked again without them.
+    assert.equal(textIn(await read(await ask(`api:${id}:text-only`))), "Answer from text-only.");
+    assert.equal(provider.received.at(-1)!.body.tools, undefined);
+    // From now on, this is known.
+    const asked = provider.received.length;
+    await (await ask(`api:${id}:text-only`)).text();
+    assert.equal(provider.received.length, asked + 1);
+    assert.match(await (await ask(`api:${id}:broke`)).text(), /credit limit/);
+    const image = { role: "user", content: [{ type: "image_url", image_url: { url: "data:image/jpeg;base64,AAAA" } }] };
+    assert.equal((await clean.call("POST", "/api/chat", { model: `api:${id}:text-only`, messages: [image] })).status, 415);
+    const written = await read(await clean.call("POST", "/api/chat", { model: `api:${id}:big`, messages: [{ role: "user", content: "REPEATED" }] }));
+    const file = written.filter((event) => event.type === "file");
+    assert.deepEqual([file.map((event) => event.add).join(""), file[0].title, file.at(-1).isDone, new Set(file.map((event) => event.id)).size], ["One two", "List", true, 1]);
+    const thought = await read(await clean.call("POST", "/api/chat", { model: `api:${id}:big`, messages: [{ role: "user", content: "THINK" }] }));
+    assert.deepEqual(thought.slice(1), [
+      { type: "thinking", text: "Hm. " }, { type: "thinking", text: "Yes." }, { type: "text", text: "Done." },
+      { type: "usage", usage: { input: 7, output: 3 } }, { type: "done" },
+    ]);
+    const silent = await clean.call("POST", "/api/chat", { model: `api:${id}:big`, messages: [{ role: "user", content: "SILENT" }] });
+    assert.match(await silent.text(), /did not write an answer/);
+    // An error in the middle is explained instead of just breaking the connection, without repeating the provider.
+    const failed = await read(await clean.call("POST", "/api/chat", { model: `api:${id}:big`, messages: [{ role: "user", content: "BREAK" }] }));
+    assert.deepEqual([textIn(failed), failed.at(-1)], ["Half ", { type: "error", message: "The model is not available right now." }]);
+    assert.equal(sent.model.length, before);
+
+    assert.equal((await clean.call("DELETE", `/api/connections/${id}`)).status, 204);
+    const count = provider.received.length;
+    assert.equal((await ask(`api:${id}:big`)).status, 409);
+    for (const lost of ["big", "api:broken:big"]) assert.equal((await ask(lost)).status, 409);
+    assert.equal(provider.received.length, count);
+  } finally {
+    await clean.stop();
+    provider.close();
   }
 });

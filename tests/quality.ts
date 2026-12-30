@@ -1,3 +1,4 @@
+import type { AnswerEvent } from "../server/answer.ts";
 import { start } from "./start.ts";
 
 // Asks the real model from .env about the example documents: `npm run quality`.
@@ -37,8 +38,9 @@ const jobs = Array.from({ length: ROUNDS }, () => questions.map((_, i) => i)).fl
 const work = async () => {
   for (let i = jobs.shift(); i !== undefined; i = jobs.shift()) {
     const [question, expected, source, forbidden] = questions[i]!;
-    const answer = await (await app.call("POST", "/api/chat", { messages: [{ role: "user", content: question }], question })).text();
-    const text = answer.replace(/<search [^]*?<\/search>/g, "").trim();
+    const response = await app.call("POST", "/api/chat", { messages: [{ role: "user", content: question }], question });
+    const events: AnswerEvent[] = (await response.text()).trim().split("\n").map((line) => JSON.parse(line));
+    const text = events.map((event) => (event.type === "text" ? event.text : "")).join("").trim();
     const isRight = expected.test(text) && !forbidden?.test(text);
     if (isRight) results[i]!.right++;
     else console.log(`\nWrong: ${question}\n${text}`);

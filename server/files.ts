@@ -4,9 +4,6 @@ import type { Document } from "./readDocument.ts";
 
 const MAX_SECONDS = 60;
 
-/** Whether the model can read images is something only the person setting it up knows. */
-const seesImages = process.env.MODEL_IMAGES === "true";
-
 export const READABLE = ["pdf", "docx", "xlsx", "pptx", "txt", "md", "csv"];
 export const typeOf = (name: string) => name.split(".").pop()!.toLowerCase();
 
@@ -26,12 +23,11 @@ export async function readUpload(c: Context): Promise<Response | { file: File; d
   const { type, problem } = detect(file.name, bytes);
   if (problem) return c.text(problem, 415);
   if (type === "picture") {
-    if (!seesImages) return c.text("The model cannot read images.", 415);
     return { file, document: { text: "", info: "Image", images: [""] } };
   }
 
   try {
-    const document = await readInWorker(type, bytes, seesImages);
+    const document = await readInWorker(type, bytes, true);
     if (!document.text.trim()) return c.text("No readable text. The file may be a scan.", 422);
     return { file, document };
   } catch (error) {
@@ -65,10 +61,9 @@ function detect(name: string, bytes: Uint8Array): { type: string; problem?: stri
   const isText = /^(\xFF\xFE|\xFE\xFF)/.test(start) || !content.includes(0);
   if (isPicture) return { type: "", problem: "Not readable. The image may be damaged." };
   if (isText && !start.startsWith("PK")) return { type: "text" };
-  const images = seesImages ? "images (JPG, PNG, WebP) " : "";
   // A known extension with unknown content usually means: damaged.
   if (READABLE.includes(typeOf(name))) return { type: "", problem: "Not readable. The file may be damaged." };
-  return { type: "", problem: `Supported are PDF, Word, Excel, PowerPoint, ${images}and text files.` };
+  return { type: "", problem: `Supported are PDF, Word, Excel, PowerPoint, images (JPG, PNG, WebP) and text files.` };
 }
 
 /** A separate worker thread: a broken or huge file can neither block nor crash the server. */

@@ -1,3 +1,5 @@
+import { runGGUF } from "./server/gguf.ts";
+import { startLMStudio } from "./server/modelServer.ts";
 import { execFileSync, spawn } from "node:child_process";
 import { copyFileSync, existsSync } from "node:fs";
 import { homedir } from "node:os";
@@ -14,7 +16,6 @@ process.loadEnvFile();
 const { MODEL_URL = "", MODEL_NAME = "", MODEL_CONTEXT = "", SEARCH_MODEL, SEARCH_MODEL_URL, WEB_SEARCH_URL, WEB_SEARCH_START, PORT = "3000" } = process.env;
 
 const isUp = (url: string) => fetch(url, { signal: AbortSignal.timeout(3000) }).then(() => true, () => false);
-const isLocal = (url: string) => ["127.0.0.1", "localhost"].includes(new URL(url).hostname);
 const address = `http://127.0.0.1:${PORT}`;
 
 if (await isUp(address)) {
@@ -24,7 +25,7 @@ if (await isUp(address)) {
 
 /** Loads the models in LM Studio. A model on another server or in another program is started there. */
 async function startModels() {
-  if (!MODEL_URL || !isLocal(MODEL_URL)) return;
+  if (!MODEL_URL || !startLMStudio(new URL(MODEL_URL), process.env.LM_STUDIO_AUTOSTART)) return;
   const own = join(homedir(), ".lmstudio", "bin", process.platform === "win32" ? "lms.exe" : "lms");
   if (!existsSync(own)) {
     if (!(await isUp(MODEL_URL))) console.log(`No model at ${MODEL_URL}. Start your model program, then the chat will answer.`);
@@ -39,8 +40,8 @@ async function startModels() {
       console.log(`Loading model: ${name}`);
       lms("load", name, "-y", ...options);
     };
-    load(MODEL_NAME, ...(MODEL_CONTEXT ? ["--context-length", MODEL_CONTEXT] : []));
-    if (SEARCH_MODEL && !SEARCH_MODEL_URL) load(SEARCH_MODEL);
+    if (MODEL_NAME) load(MODEL_NAME, ...(MODEL_CONTEXT ? ["--context-length", MODEL_CONTEXT] : []));
+    if (process.env.KNOWLEDGE_DIR && SEARCH_MODEL && !SEARCH_MODEL_URL) load(SEARCH_MODEL);
   } catch (error) {
     console.log(`LM Studio reports a problem: ${(error as { stderr?: string }).stderr?.trim() || (error as Error).message}`);
     console.log("Check that the models named in .env are downloaded in LM Studio.");
@@ -58,5 +59,14 @@ async function startWebSearch() {
   console.log("The search service does not start. Everything else works anyway.");
 }
 
-await Promise.all([startModels(), startWebSearch()]);
+const file = process.argv[2] || process.env.MODEL_FILE;
+if (file) {
+  console.log("Loading local GGUF…");
+  const runtime = await runGGUF(file, process.env.LLAMA_SERVER || undefined, Number(MODEL_CONTEXT) || 8192);
+  // The chosen file is a text model. Never reuse an unrelated embedding or vision configuration.
+  Object.assign(process.env, runtime.env, { MODEL_IMAGES: "false", SEARCH_MODEL: "" });
+} else {
+  if (MODEL_NAME) await startModels();
+}
+await startWebSearch();
 await import("./server/index.ts");

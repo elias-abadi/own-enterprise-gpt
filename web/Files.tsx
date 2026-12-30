@@ -4,7 +4,8 @@ import { createContext, lazy, Suspense, type ReactNode, useContext, useEffect, u
 import { createPortal } from "react-dom";
 import { loadOriginal } from "./chatStore.ts";
 import { formats, saveAs } from "./download.ts";
-import { type CreatedFile, foundIn, isPicture, PLACE, type StoredFile, toFile } from "./files.ts";
+import type { FilePart } from "./answer.ts";
+import { foundIn, isPicture, PLACE, type StoredFile, toFile } from "./files.ts";
 import { previewId } from "./Knowledge.tsx";
 import { DocumentText } from "./Markdown.tsx";
 import { ProjectContext } from "./projectStore.ts";
@@ -102,7 +103,7 @@ function Picture({ name, load, isSmall }: { name: string; load: () => Promise<Bl
 }
 
 /** A file the model has created. */
-export function CreatedFileCard({ data: file }: { data: CreatedFile }) {
+export function CreatedFileCard({ data: file }: { data: FilePart }) {
   const messageId = useAuiState((s) => s.message.id);
   const isRunning = useAuiState((s) => s.message.status?.type === "running");
   const isWriting = isRunning && !file.isDone;
@@ -111,7 +112,7 @@ export function CreatedFileCard({ data: file }: { data: CreatedFile }) {
   return (
     <div className="file" data-state={isWriting ? "running" : "complete"}>
       <Card
-        id={messageId + file.title}
+        id={messageId + file.id}
         name={file.title}
         info={isWriting ? "Writing …" : file.isDone ? label : `${label}, incomplete`}
         icon={isTable ? <Table2 /> : <FileText />}
@@ -247,7 +248,7 @@ function Table({ markdown }: { markdown: string }) {
   );
 }
 
-function Downloads({ file }: { file: CreatedFile }) {
+function Downloads({ file }: { file: FilePart }) {
   const [isBusy, setIsBusy] = useState(false);
   const [problem, setProblem] = useState<string | void>();
   return (
@@ -258,7 +259,7 @@ function Downloads({ file }: { file: CreatedFile }) {
           key={name}
           className="download"
           disabled={isBusy}
-          title={`Als ${name} herunterladen`}
+          title={`Download as ${name}`}
           onClick={async () => {
             setIsBusy(true);
             try {

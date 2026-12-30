@@ -17,7 +17,7 @@ export async function searchWeb(query: string, signal: AbortSignal): Promise<Pag
     const { results = [], unresponsive_engines = [] } = (await response.json()) as { results?: any[]; unresponsive_engines?: unknown[] };
     if (results.length === 0 && unresponsive_engines.length > 0) throw new Error("No search engine answered");
     return results
-      .filter((p) => /^https?:\/\//.test(p?.url) && p.title)
+      .filter((p) => /^https?:\/\//.test(p?.url) && URL.canParse(p.url) && p.title)
       .slice(0, PAGES)
       .map((p) => ({ title: String(p.title), url: p.url, text: String(p.content ?? ""), date: String(p.publishedDate ?? "").slice(0, 10) }));
   } catch (error) {

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { after, afterEach, before, beforeEach, test } from "node:test";
 import { browserPath, openBrowser } from "./browser.ts";
-import { sent, start } from "./start.ts";
+import { sent, start, startProvider } from "./start.ts";
 
 // Clicks through the built interface. `npm test` builds it first.
 
@@ -91,6 +91,8 @@ test("attach files, view them and open them as a source", options, async () => {
   await page.see("3 slides", ".composer");
   await page.ask("EVERYTHING please");
   await page.see("End of the answer.");
+  await answers(1);
+  assert.match(sent.model.at(-1).messages[0].content, /In attached files/);
   await page.see("Source not found", ".answer");
   // A source with two pages that was written as a link can be opened too.
   await page.see("More in the full quote", ".answer");
@@ -126,6 +128,7 @@ test("view and download created documents and tables", options, async () => {
     navigator.clipboard.writeText = async (text) => void saved.push(text);`);
   await page.ask("EVERYTHING please");
   await page.see("End of the answer.");
+  await answers(1);
   await page.click("Minutes", ".answer");
   await page.see("Everyone was there.", PREVIEW);
   const formats = `[...document.querySelectorAll("${PREVIEW} .download")].map((e) => e.innerText)`;
@@ -171,6 +174,38 @@ test("assistant and web search", options, async () => {
   await page.ask("How tall is the Eiffel Tower?");
   await page.see("Searched the web", ".answer");
   assert.deepEqual(sent.web, ["How tall is the Eiffel Tower?"]);
+  await answers(1);
+});
+
+test("steps, thoughts and the model stay visible after reloading", options, async () => {
+  await page.open();
+  await page.click("How tall is the Eiffel Tower?", LIST);
+  await page.click("Searched the web: How tall is the Eiffel Tower? (1 page)", ".answer");
+  await page.see("First page", ".answer");
+  await page.ask("PONDER");
+  await page.see("It is a spider.");
+  await page.see("test", ".answer .model");
+  await page.open();
+  await page.click("How tall is the Eiffel Tower?", LIST);
+  await page.see("It is a spider.");
+  assert.equal(await page.run("document.body.innerText.includes('count the legs')"), false);
+  await page.click("Thoughts", ".answer");
+  await page.see("First I count the legs.");
+  // The model does not get its earlier thoughts again.
+  await page.ask("And how many eyes?");
+  await answers(3);
+  assert.doesNotMatch(JSON.stringify(sent.model.at(-1).messages), /count the legs/);
+});
+
+test("a chat from an earlier version opens with its files and searches", options, async () => {
+  const { id } = await (await app.call("POST", "/api/chats", {})).json();
+  const text = 'Here it is.\n\n<search words="rent">[]</search>\n\n<document title="Old letter">\nDear landlord\n</document>';
+  await app.call("POST", `/api/chats/${id}/messages`, { id: "q", parent: null, role: "user", text: "Write a letter", state: "complete", files: [] });
+  await app.call("POST", `/api/chats/${id}/messages`, { id: "a", parent: "q", role: "assistant", text, state: "complete", files: [] });
+  await page.open(1440, 900, `#${id}`);
+  await page.see("Searched company knowledge: rent (nothing found)", ".answer");
+  await page.click("Old letter", ".answer");
+  await page.see("Dear landlord", PREVIEW);
 });
 
 test("a clear message when the model fails", options, async () => {
@@ -188,7 +223,7 @@ const LAYOUT = `(() => {
   if (document.documentElement.scrollWidth > innerWidth) found.push("Page is too wide: " + document.documentElement.scrollWidth);
   for (const e of document.querySelectorAll("button, a, textarea, input")) {
     if (!e.checkVisibility({ opacityProperty: true, visibilityProperty: true }) || e.type === "file") continue;
-    const name = (e.ariaLabel || e.innerText || e.placeholder || "").trim().slice(0, 40);
+    const name = (e.ariaLabel || e.innerText || e.labels?.[0]?.innerText || e.placeholder || "").trim().slice(0, 40);
     const r = e.getBoundingClientRect();
     if (!name) found.push("Without a name: " + e.outerHTML.slice(0, 80));
     if (r.left < -1 || r.right > innerWidth + 1) found.push("Sticks out: " + name);
@@ -219,5 +254,114 @@ test("everything fits the window, from phone to PC", options, async () => {
     if (width <= 800) await page.click("Chats");
     await page.see("Today", LIST);
     await check(`Chat list ${width}`);
+  }
+});
+
+test("switch models mid-chat and enter an unlisted ID", options, async () => {
+  await page.ask("First question");
+  await answers(1);
+  assert.equal(sent.model.at(-1).model, "test");
+  await page.click("Choose model");
+  await page.click("second-model", ".models");
+  await page.ask("Second question");
+  await answers(2);
+  assert.equal(sent.model.at(-1).model, "second-model");
+  assert.match(JSON.stringify(sent.model.at(-1).messages), /First question/);
+  await page.click("Choose model");
+  await page.type("Model ID", "custom:7b");
+  await page.click("Use “custom:7b”");
+  await page.ask("Third question");
+  await answers(3);
+  assert.equal(sent.model.at(-1).model, "custom:7b");
+});
+
+test("first run without a default model or sample content", options, async () => {
+  const clean = await start({ MODEL_NAME: "", MODEL_CONTEXT: "2048", KNOWLEDGE_DIR: "", ASSISTANTS_DIR: "" });
+  try {
+    const fresh = await openBrowser(clean.url);
+    try {
+      await fresh.open(360, 740);
+      await fresh.see("Start with a local model");
+      await fresh.see("Recommended");
+      assert.deepEqual(await fresh.run(LAYOUT), []);
+      await fresh.click("Close model picker");
+      await fresh.type("Question", "Keep this draft");
+      assert.ok(await fresh.run('document.querySelector("[aria-label=Send]").disabled'));
+      await fresh.click("Choose model");
+      await fresh.click("Connections");
+      await fresh.see("second-model", ".models");
+      assert.deepEqual(await fresh.run(LAYOUT), []);
+      await fresh.click("second-model", ".models");
+      await fresh.click("Send");
+      await fresh.see(ANSWER);
+      assert.equal(sent.model.at(-1).model, "second-model");
+      assert.doesNotMatch(JSON.stringify(sent.model.at(-1)), /search_company_knowledge|Halmberg/);
+      assert.deepEqual(fresh.problems, []);
+    } finally {
+      await fresh.close();
+    }
+  } finally {
+    await clean.stop();
+  }
+});
+
+test("a company with a locked model shows its name and no model menu", options, async () => {
+  const locked = await start({ COMPANY_NAME: "Halmberg Solar", MODEL_NOTE: "Runs on this computer", MODEL_LOCKED: "true" });
+  const fresh = await openBrowser(locked.url);
+  try {
+    await fresh.open(360, 740);
+    await fresh.see("Halmberg Solar", "header");
+    await fresh.see("Runs on this computer");
+    await fresh.gone("Choose model");
+    assert.deepEqual(await fresh.run(LAYOUT), []);
+    await fresh.ask("Hello");
+    await fresh.see("This is the answer.");
+    assert.deepEqual(fresh.problems, []);
+  } finally {
+    await fresh.close();
+    await locked.stop();
+  }
+});
+
+test("connect a provider, chat with it, reload and remove it", options, async () => {
+  const provider = await startProvider();
+  const clean = await start({ MODEL_URL: "", MODEL_NAME: "", MODEL_IMAGES: "", KNOWLEDGE_DIR: "", ASSISTANTS_DIR: "" });
+  const fresh = await openBrowser(clean.url);
+  try {
+    await fresh.open(360, 740);
+    await fresh.click("Connections");
+    await fresh.see("Use models from another program");
+    assert.deepEqual(await fresh.run(LAYOUT), []);
+    await fresh.type("Server address", provider.url + "/v1", ".models");
+    await fresh.type("API key (if needed)", "secret-key", ".models");
+    await fresh.click("Connect");
+    await fresh.click("text-only", ".models");
+    // A model that cannot see says so before the question is sent, and the question still works.
+    await fresh.choose("Attach file", "diagram.png");
+    await fresh.see("This model cannot see images", ".composer");
+    await fresh.ask("What is this?");
+    await fresh.see("Answer from text-only.");
+    assert.match(JSON.stringify(provider.received.at(-1)!.body.messages), /cannot see the images/);
+    assert.doesNotMatch(JSON.stringify(provider.received.at(-1)!.body.messages), /image_url/);
+    await fresh.open(1440, 900);
+    await fresh.see("text-only", "header");
+    await fresh.click("What is this?", LIST);
+    // A better model gets to see the same image without uploading it again.
+    await fresh.click("Choose model");
+    await fresh.click("big", ".models");
+    await fresh.ask("And now?");
+    await fresh.see("Answer from big.");
+    assert.match(JSON.stringify(provider.received.at(-1)!.body.messages), /image_url/);
+    await fresh.click("Choose model");
+    await fresh.click("Remove LM Studio");
+    await fresh.click("Remove connection");
+    await fresh.see("Use models from another program");
+    // The removed model is no longer chosen.
+    await fresh.gone("big", "header");
+    assert.deepEqual(fresh.problems, []);
+  } finally {
+    await fresh.close();
+    await clean.stop();
+    provider.close();
   }
 });

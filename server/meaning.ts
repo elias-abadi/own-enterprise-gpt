@@ -3,9 +3,11 @@ import OpenAI from "openai";
 // Finds texts with a similar meaning even if they use other words: "sick note" finds "medical certificate".
 // A small model of its own does this. It turns every text into a series of numbers. Similar texts get similar series.
 const { SEARCH_MODEL, SEARCH_MODEL_URL, SEARCH_MODEL_KEY, MODEL_URL, MODEL_KEY } = process.env;
-export const searchModel = SEARCH_MODEL || undefined;
+const address = SEARCH_MODEL_URL || MODEL_URL;
+// Without an address the package would send company documents to its own default provider.
+export const searchModel = (address && SEARCH_MODEL) || undefined;
 
-const client = new OpenAI({ baseURL: SEARCH_MODEL_URL || MODEL_URL, apiKey: SEARCH_MODEL_KEY || (SEARCH_MODEL_URL ? "" : MODEL_KEY) || "lokal", maxRetries: 0 });
+const client = new OpenAI({ baseURL: address || "http://127.0.0.1", apiKey: SEARCH_MODEL_KEY || (SEARCH_MODEL_URL ? "" : MODEL_KEY) || "lokal", maxRetries: 0, fetchOptions: { redirect: "error" } });
 
 /** The series of numbers, all scaled to length 1. A simple sum is then enough to compare them. */
 export async function toMeaning(texts: string[], signal?: AbortSignal) {

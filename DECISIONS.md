@@ -262,6 +262,31 @@ The benchmark is ChatGPT, Claude and Copilot:
 - **Learned:** If a request only contains item numbers, the model does not always look them up and invents prices. An additional instruction changed nothing in four of four attempts and was removed again.
 - **Language:** The project began in German. This version is English throughout, and the model answers in the language of the question.
 
+### 34. Any number of model servers, side by side (29 Dec 2026)
+- **Decision:** Besides the server in `.env`, more servers and providers with an OpenAI-compatible API can be connected in the app. Models can be switched in the middle of a chat.
+- **Per model instead of globally:** Context size, images and tools are read from the server where it reports them. If something is unknown, nothing is blocked. The app then explains the error if the model refuses.
+- **Keys:** They stay on the server and only go to their own provider. They are stored unencrypted in the database.
+- **Never a silent switch:** If a connection was removed, the chat reports that instead of asking another server. Otherwise a chat could end up in the wrong place.
+- **Limit:** Tested against simulated providers, not with real cloud accounts.
+
+### 35. Local models without LM Studio (29 Dec 2026)
+- **Decision:** The app can download three Qwen3 models itself, check them against a fixed SHA-256 value and run them with llama.cpp. A model file of your own opens with `npm start -- model.gguf`.
+- **Why:** The first start required a second program and two manual downloads.
+- **Limits:** One text model at a time, no images. On this PC, Windows blocked the downloaded llama.cpp build because it is not signed. With Ollama installed, the app uses the llama.cpp that comes with it.
+- **LM Studio stays the default** for the example company, because the measured model runs there.
+
+### 36. An answer consists of parts (29 Dec 2026)
+- **Decision:** Text, thinking, search steps and files arrive as separate events and are stored that way, together with the name of the model.
+- **Before:** Everything was one text with hidden tags in it.
+- **What it brings:** A search step opens and shows which files were found. Errors in the middle of an answer are explained.
+- **Older chats** are translated when they are opened.
+- **Learned:** The rule for naming sources was only sent along with attached files at first. All tests passed, but the small model then got 40 instead of 45 of 48 answers right and named the correct source in 33 instead of 39 of 42. Now it is also sent for company knowledge.
+
+### 37. The company can lock the model (30 Dec 2026)
+- **Problem:** With decision 34, every employee could have connected a cloud provider and sent company documents there.
+- **Decision:** `MODEL_LOCKED=true` is the setting of the example company. The model menu disappears, and the server rejects other models, new connections and downloads.
+- **Why on the server:** Hiding a button protects nothing.
+
 ## Order of the features
 
 Compared with ChatGPT, Claude, Copilot, Langdock and Open WebUI. The login deliberately comes later.

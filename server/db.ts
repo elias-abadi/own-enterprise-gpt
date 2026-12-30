@@ -62,6 +62,14 @@ db.exec(`
     key   BLOB NOT NULL,
     PRIMARY KEY (chat, id)
   ) STRICT;
+
+  -- Model servers and cloud providers added in the app. The keys never leave the server, see connections.ts.
+  CREATE TABLE IF NOT EXISTS connections (
+    id   TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    url  TEXT NOT NULL,
+    key  TEXT NOT NULL
+  ) STRICT;
 `);
 
 /** Adds a column that older databases do not have yet. */
@@ -70,6 +78,8 @@ function addColumn(table: string, name: string, definition: string) {
   if (!exists) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
 }
 addColumn("messages", "files", "TEXT NOT NULL DEFAULT '[]'");
+// The parts of an answer, see answer.ts. Older answers only have their text, web/oldAnswers.ts reads those.
+addColumn("messages", "answer", "TEXT");
 addColumn("chats", "project", "TEXT REFERENCES projects (id) ON DELETE CASCADE");
 // The name of the file, see assistants.ts.
 addColumn("chats", "assistant", "TEXT");

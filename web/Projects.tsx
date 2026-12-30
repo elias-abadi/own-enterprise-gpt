@@ -117,7 +117,7 @@ export function ProjectList({ onOpen }: { onOpen: () => void }) {
   );
 }
 
-/** Shown at the top next to the company name while a project is open. */
+/** Shown at the top in the header while a project is open. */
 export function ProjectTitle() {
   const { selected, open } = useContext(ProjectContext);
   if (!selected) return null;

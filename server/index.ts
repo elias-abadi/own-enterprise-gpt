@@ -1,3 +1,4 @@
+import { local, installedModels } from "./local.ts";
 import { serve } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { Hono } from "hono";
@@ -7,12 +8,15 @@ import { secureHeaders } from "hono/secure-headers";
 import { assistants } from "./assistants.ts";
 import { chat } from "./chat.ts";
 import { chats } from "./chats.ts";
+import { connections, defaultModel, isLocked, listConnections, models } from "./connections.ts";
 import { readFile } from "./files.ts";
-import { hasKnowledge, knowledge } from "./knowledge.ts";
+import { knowledge } from "./knowledge.ts";
 import { projects } from "./projects.ts";
 import { hasWeb } from "./web.ts";
 
 const app = new Hono();
+process.once("SIGINT", () => process.exit(130));
+process.once("SIGTERM", () => process.exit(143));
 
 // The browser may only connect to our server and nothing else.
 app.use(
@@ -47,6 +51,10 @@ app.use("/api/*", async (c, next) => {
   c.header("Cache-Control", "no-store");
 });
 
+if (isLocked) for (const path of ["/api/local/*", "/api/connections/*"]) app.use(path, async (c) => c.text("Your company has chosen the model for this chat.", 403));
+app.route("/api/local", local);
+app.route("/api/models", models);
+app.route("/api/connections", connections);
 app.post("/api/chat", chat);
 app.post("/api/files", readFile);
 app.route("/api/chats", chats);
@@ -58,8 +66,11 @@ app.get("/api/info", (c) =>
     web: hasWeb,
     company: process.env.COMPANY_NAME ?? "",
     modelNote: process.env.MODEL_NOTE ?? "",
-    // Results from company knowledge are only added while answering and need room too.
-    modelContext: (Number(process.env.MODEL_CONTEXT) || 16384) - (hasKnowledge ? 4000 : 0),
+    locked: isLocked,
+    installed: installedModels().map(({ id }) => id),
+    singleFile: process.env.LOCAL_GGUF_ACTIVE === "true",
+    model: defaultModel,
+    connections: listConnections(),
   }),
 );
 

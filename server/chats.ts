@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { randomUUID } from "node:crypto";
+import { isAnswer } from "./answer.ts";
 import { findAssistant } from "./assistants.ts";
 import { db, owner } from "./db.ts";
 import { openOriginal, type Place, removeOriginal, saveOriginal } from "./originals.ts";
@@ -24,11 +25,11 @@ const sql = {
     SELECT chats.id, title, text, max(position) FROM chats LEFT JOIN messages ON chat = chats.id
     WHERE owner = ? AND contains_all(?, title, text, (SELECT group_concat(value ->> 'name', ' ') FROM json_each(files)))
     GROUP BY chats.id ORDER BY updated DESC LIMIT 50`),
-  messages: db.prepare("SELECT id, parent, role, text, state, files FROM messages WHERE chat = ? ORDER BY position"),
+  messages: db.prepare("SELECT id, parent, role, text, state, files, answer FROM messages WHERE chat = ? ORDER BY position"),
   addOriginal: db.prepare("INSERT OR IGNORE INTO originals (chat, id, name, key) VALUES (?, ?, ?, ?)"),
   originals: db.prepare("SELECT name FROM originals WHERE chat = ?"),
   original: db.prepare("SELECT name, key FROM originals WHERE chat = ? AND id = ?"),
-  add: db.prepare("INSERT OR IGNORE INTO messages (id, chat, parent, role, text, state, files) VALUES (?, ?, ?, ?, ?, ?, ?)"),
+  add: db.prepare("INSERT OR IGNORE INTO messages (id, chat, parent, role, text, state, files, answer) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"),
 };
 
 /** The text of a file is stored with the message, its original under the same id in originals. */
@@ -64,7 +65,7 @@ chats.post("/search", async (c) => {
 
 /** The text around the first match. */
 function excerpt(text: string, query: string) {
-  const line = text.replace(/<(search|websearch) .*?<\/\1>/g, "").replace(/<\w+ title="([^"\n]*)">/g, "$1 ").replace(/<\/(document|table)>|[*#|`]/g, " ").replace(/\s+/g, " ").trim();
+  const line = text.replace(/<(search|websearch|suche|websuche) .*?<\/\1>/gs, "").replace(/<\w+ (?:title|titel)="([^"\n]*)">/g, "$1 ").replace(/<\/(document|table|dokument|tabelle)>|[*#|`]/g, " ").replace(/\s+/g, " ").trim();
   const hits = plain(query).split(/\s+/).map((word) => plain(line).indexOf(word)).filter((at) => at >= 0);
   const start = Math.max(0, Math.min(...hits, line.length) - 30);
   return hits.length ? (start ? "…" : "") + line.slice(start, start + 120) : "";
@@ -96,7 +97,7 @@ chats.delete("/:id", async (c) => {
 });
 
 chats.get("/:id/messages", (c) =>
-  c.json(sql.messages.all(c.var.id).map((m) => ({ ...m, files: JSON.parse(m.files as string) }))),
+  c.json(sql.messages.all(c.var.id).map((m) => ({ ...m, files: JSON.parse(m.files as string), answer: JSON.parse((m.answer as string | null) ?? "null") }))),
 );
 
 chats.post("/:id/messages", async (c) => {
@@ -108,12 +109,13 @@ chats.post("/:id/messages", async (c) => {
     typeof m.text === "string" &&
     ["complete", "stopped", "error"].includes(m.state) &&
     Array.isArray(m.files) &&
-    m.files.every(isFile);
+    m.files.every(isFile) &&
+    (m.answer == null || isAnswer(m.answer));
   if (!valid) return c.text("Invalid message.", 400);
   // The chat may have been deleted while the message was on its way.
   if (!sql.get.get(c.var.id, owner(c))) return c.text("This chat does not exist.", 404);
   const files = m.files.map(({ id, name, info, text, images }: StoredFile) => ({ id, name, info, text, images }));
-  sql.add.run(m.id, c.var.id, m.parent, m.role, m.text, m.state, JSON.stringify(files));
+  sql.add.run(m.id, c.var.id, m.parent, m.role, m.text, m.state, JSON.stringify(files), m.answer ? JSON.stringify(m.answer) : null);
   sql.touch.run(Date.now(), c.var.id);
   return c.body(null, 204);
 });

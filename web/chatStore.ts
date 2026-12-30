@@ -5,7 +5,9 @@ import {
   type ThreadMessage,
 } from "@assistant-ui/react";
 import { createAssistantStream } from "assistant-stream";
-import { splitAnswer, type StoredFile, textOf, toAttachment, toFile } from "./files.ts";
+import { type Answer, toAnswer, toContent } from "./answer.ts";
+import { type StoredFile, textForModel, textOf, toAttachment, toFile } from "./files.ts";
+import { readOldAnswer } from "./oldAnswers.ts";
 
 /** What a chat belongs to. */
 type Home = { project: string | null; assistant: string | null };
@@ -14,7 +16,10 @@ type StoredMessage = {
   id: string;
   parent: string | null;
   role: "user" | "assistant";
+  /** For an answer, only the search still reads this. */
   text: string;
+  /** Missing for questions and for answers from earlier versions. */
+  answer?: Answer | null;
   state: "complete" | "stopped" | "error";
   files: StoredFile[];
 };
@@ -186,7 +191,8 @@ export function createHistory(onProblem: OnProblem, chat: OpenChat): ThreadHisto
         id: message.id,
         parent: parentId?.replace(UNANSWERED, "") ?? null,
         role: message.role,
-        text: textOf(message),
+        text: message.role === "user" ? textOf(message) : textForModel(message),
+        answer: message.role === "assistant" ? toAnswer(message) : null,
         state: stateOf(message),
         files: message.attachments?.map(toFile) ?? [],
       } satisfies StoredMessage);
@@ -203,7 +209,7 @@ export function createHistory(onProblem: OnProblem, chat: OpenChat): ThreadHisto
 /** Marks the placeholder for a missing answer. It is never saved. */
 const UNANSWERED = "unbeantwortet-";
 
-function toMessage({ id, role, text, state, files }: StoredMessage) {
+function toMessage({ id, role, text, state, files, answer }: StoredMessage) {
   if (role === "user") return { id, role, content: text, attachments: files.map(toAttachment) };
   const status =
     state === "complete"
@@ -213,9 +219,10 @@ function toMessage({ id, role, text, state, files }: StoredMessage) {
         : ({
             type: "incomplete",
             reason: "error",
-            error: text ? "The answer was interrupted and is incomplete." : "This question was not answered.",
+            error: text || answer?.parts.length ? "The answer was interrupted and is incomplete." : "This question was not answered.",
           } as const);
-  return { id, role, content: splitAnswer(text), status };
+  const { parts, ...custom } = answer ?? { parts: readOldAnswer(text) };
+  return { id, role, content: toContent(parts), status, metadata: { custom } };
 }
 
 function stateOf({ status }: ThreadMessage): StoredMessage["state"] {

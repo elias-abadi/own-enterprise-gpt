@@ -17,7 +17,7 @@ const paths = [
 export const browserPath = paths.find((path) => path && existsSync(path));
 
 /** Runs in the page: finds visible controls by label or text. */
-const FIND = `(name, area) => [...document.querySelectorAll((area ?? "") + " :is(button, a, input, textarea, label)")].filter((e) =>
+const FIND = `(name, area) => [...document.querySelectorAll((area ?? "") + " :is(button, a, input, textarea, label, summary)")].filter((e) =>
   e.checkVisibility() && [e.ariaLabel, e.innerText?.trim(), e.querySelector("strong")?.innerText].includes(name)).at(-1)`;
 
 export async function openBrowser(url: string) {
@@ -118,7 +118,9 @@ export async function openBrowser(url: string) {
       await until(`!!document.querySelector("[aria-label=Question]")`, "The page does not load.");
     },
     async type(name: string, text: string, area?: string) {
+      // While the page is loading, a field can still move away under the mouse. Then click again.
       await click(name, area);
+      if (!(await run("!!document.activeElement.select"))) await click(name, area);
       await run("document.activeElement.select()");
       await send("Input.insertText", { text });
     },

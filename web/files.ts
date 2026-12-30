@@ -1,4 +1,5 @@
 import type { Attachment, AttachmentAdapter, CompleteAttachment, PendingAttachment, ThreadMessage } from "@assistant-ui/react";
+import { partsOf } from "./answer.ts";
 import { imagesOf } from "./images.ts";
 
 /**
@@ -77,75 +78,23 @@ export function toFile({ id, name, content = [] }: Attachment): StoredFile {
   return { id, name, info: data("info")?.data ?? "", text, images: data("images")?.data ?? [] };
 }
 
-/** A file the model has created. */
-export type CreatedFile = { kind: "document" | "table"; title: string; content: string; isDone: boolean };
-
-/** A search in company knowledge and what it found. */
-export type Search = { words: string; files: { id: string; name: string; places: string[] }[] };
-
-/** A web search. [Web 1] in the answer means the first page. */
-export type WebSearch = { words: string; pages: { title: string; url: string }[] };
-
-/** Splits an answer into text, searches and created files. documents.ts defines how the server writes them. */
-export function splitAnswer(answer: string) {
-  // A tag that has only half arrived, such as <document, should not be visible.
-  const text = answer.replace(/\n*<\/?(?:d|do|doc|docu|docum|docume|documen|t|ta|tab|tabl|s|se|sea|sear|searc|w|we|web|webs|webse|websea|websear|websearc|(?:document|table|search|websearch)[^>\n]*)?$/, "");
-  const parts = [];
-  let end = 0;
-  for (const match of text.matchAll(/<(document|table|search|websearch) (?:title|words)="([^"\n]*)">\n?([\s\S]*?)(\n?<\/\1>|$)/g)) {
-    const before = text.slice(end, match.index);
-    if (before.trim()) parts.push({ type: "text" as const, text: before });
-    const [all, kind, title, content, close] = match as unknown as [string, CreatedFile["kind"] | "search" | "websearch", string, string, string];
-    if (kind === "document" || kind === "table") {
-      parts.push({ type: "data" as const, name: "file", data: { kind, title, content, isDone: close !== "" } satisfies CreatedFile });
-    } else if (close && kind === "search") {
-      parts.push({ type: "data" as const, name: "search", data: { words: title, files: parseFound(content) } satisfies Search });
-    } else if (close) {
-      parts.push({ type: "data" as const, name: "web", data: { words: title, pages: parseFound(content) } satisfies WebSearch });
-    }
-    end = match.index + all.length;
-  }
-  const rest = text.slice(end);
-  if (rest.trim()) parts.push({ type: "text" as const, text: rest });
-  return parts;
-}
-
-function parseFound(json: string) {
-  try {
-    return JSON.parse(json);
-  } catch {
-    // Only a model that imitates our tags writes something like this.
-    return [];
-  }
-}
-
 /** Everything the searches of an answer have found. */
 export const foundIn = (message: Pick<ThreadMessage, "content">) =>
-  message.content.flatMap((part) => (part.type === "data" && part.name === "search" ? (part.data as Search).files : []));
+  partsOf(message).flatMap((part) => (part.type === "tool" && part.name === "search_company_knowledge" ? part.files : []));
 
-/** The counterpart of splitAnswer: the text of a message with created files, for storage and for the model. */
-export function textOf(message: Pick<ThreadMessage, "content"> | undefined) {
-  const parts = (message?.content ?? []).map((part) => {
-    if (part.type === "text") return part.text;
-    if (part.type !== "data") return "";
-    if (part.name === "search") return toNote("search", part.data.words, part.data.files);
-    if (part.name === "web") return toNote("websearch", part.data.words, part.data.pages);
-    if (part.name !== "file") return "";
-    const { kind, title, content, isDone }: CreatedFile = part.data;
-    return `\n\n<${kind} title="${title}">\n${content}${isDone ? `\n</${kind}>\n\n` : ""}`;
-  });
-  return parts.join("").trim();
-}
+/** The plain text, without files and steps. */
+export const textOf = (message: Pick<ThreadMessage, "content"> | undefined) =>
+  (message?.content ?? []).map((part) => (part.type === "text" ? part.text : "")).join("").trim();
 
-function toNote(tag: string, words: string, found: object[]) {
-  const json = JSON.stringify(found).replaceAll("<", "\\u003c").replaceAll(">", "\\u003e");
-  return `\n\n<${tag} words="${words}">${json}</${tag}>\n\n`;
-}
-
-/** The model does not need to read earlier searches. If it needs something again, it searches again and the numbers start over. */
+/**
+ * What the model reads of an earlier message: its text and the files it created, so that it can revise them.
+ * It does not need earlier searches and thinking. If it needs something again, it searches again and the numbers start over.
+ */
 export function textForModel(message: Pick<ThreadMessage, "content" | "role">) {
-  const isSearch = (part: ThreadMessage["content"][number]) => part.type === "data" && ["search", "web"].includes(part.name);
-  const text = textOf({ content: message.content.filter((part) => !isSearch(part)) as ThreadMessage["content"] });
+  const text = partsOf(message).map((part) => {
+    if (part.type === "file") return `\n\n<${part.kind} title="${part.title.replace(/["<>]/g, "")}">\n${part.content}\n</${part.kind}>\n\n`;
+    return part.type === "text" ? part.text : "";
+  }).join("").trim();
   return message.role === "assistant" ? text.replace(new RegExp(WEB_SOURCE, "g"), "") : text;
 }
 
@@ -156,11 +105,16 @@ export const WEB_SOURCE = / ?\[Web \d+(?:, ?(?:Web )?\d+)*\]/;
 export type Part = { type: "text"; text: string } | { type: "image_url"; image_url: { url: string } };
 
 /** What the model gets to read: first the files, then the question. load fetches the original of a file. */
-export async function toParts(message: Pick<ThreadMessage, "content" | "attachments" | "role">, load: (file: Attachment) => Promise<Blob | undefined>) {
+export async function toParts(message: Pick<ThreadMessage, "content" | "attachments" | "role">, load: (file: Attachment) => Promise<Blob | undefined>, seesImages = true) {
   const parts: Part[] = [];
   for (const attachment of message.attachments ?? []) {
     const file = toFile(attachment);
     let rest = `<file name="${file.name}">\n${withSources(file)}\n</file>\n\n`;
+    if (file.images.length > 0 && !seesImages) {
+      // The model has to know that something is missing. Otherwise its answer would seem complete.
+      parts.push({ type: "text", text: rest + "(You cannot see the images and scanned pages of this file. Say so if they matter for the answer.)\n\n" });
+      continue;
+    }
     const images = file.images.length === 0 ? [] : await imagesOf(file.id, file.images, () => load(attachment)).catch((error) => {
       console.error(error);
       throw new Error(`${file.name} can no longer be read. Please upload the file again.`);
@@ -200,8 +154,8 @@ export function sourceReminder(messages: readonly Pick<ThreadMessage, "attachmen
 /** Measured with Ministral 3: about 1050 tokens for a full-size image. */
 const TOKENS_PER_IMAGE = 1100;
 
-export function countFiles(attachments: readonly Attachment[] = []) {
-  return attachments.map(toFile).reduce((sum, f) => sum + countTokens(f.text) + f.images.length * TOKENS_PER_IMAGE, 0);
+export function countFiles(attachments: readonly Attachment[] = [], seesImages = true) {
+  return attachments.map(toFile).reduce((sum, f) => sum + countTokens(f.text) + (seesImages ? f.images.length * TOKENS_PER_IMAGE : 0), 0);
 }
 
 /** Estimates the length in tokens. Digits and symbols count one by one, otherwise tables would be far underestimated. */
@@ -210,3 +164,4 @@ export function countTokens(text: string) {
   for (const [run] of text.matchAll(/\p{L}+|[^\p{L}\s]/gu)) tokens += Math.ceil(run.length / 5);
   return tokens;
 }
+

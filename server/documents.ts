@@ -1,15 +1,21 @@
 import { getPartialJsonObjectFieldState, parsePartialJsonObject } from "assistant-stream/utils";
 import type { ChatCompletionFunctionTool } from "openai/resources";
+import type { AnswerEvent, FoundFile } from "./answer.ts";
 import type { Passage } from "./knowledge.ts";
 import type { Page } from "./web.ts";
 
 /** Rules for every conversation. A model does not know the date by itself. */
 type Extra = { name: string; instructions: string };
-export const instructions = ({ project, assistant, canSearch }: { project?: Extra; assistant?: Extra; canSearch: boolean }) => `You are the assistant of a company. Answer in the language of the user, clearly and without emojis. Today is ${new Date().toLocaleDateString("en-GB", { dateStyle: "full" })}.
-
-If the user wants a file, a document, a PDF or an Excel table, or wants such a file changed, always create it with the matching tool and do not repeat its content in your answer. If details are missing, do not ask, but create a complete draft with placeholders in square brackets. For all other questions you answer without a tool. An email, a short text or a comparison in a small table also belongs directly in your answer, as long as the user does not ask for a file.
-
-In attached files, the source is given in square brackets above each section. Copy it word for word after every statement from that section. Never make up sources. If something is not in the files, say so.${
+export const instructions = ({ project, assistant, canSearch, useTools, hasFiles }: { project?: Extra; assistant?: Extra; canSearch: boolean; useTools: boolean; hasFiles: boolean }) => `You are the assistant of a company. Answer in the language of the user, clearly and without emojis. Today is ${new Date().toLocaleDateString("en-GB", { dateStyle: "full" })}.${
+  useTools
+    ? "\n\nIf the user wants a file, a document, a PDF or an Excel table, or wants such a file changed, always create it with the matching tool and do not repeat its content in your answer. If details are missing, do not ask, but create a complete draft with placeholders in square brackets. For all other questions you answer without a tool. An email, a short text or a comparison in a small table also belongs directly in your answer, as long as the user does not ask for a file."
+    : ""
+}${
+  // Measured: without this rule, the small model also stops naming sources from company knowledge.
+  hasFiles || canSearch
+    ? "\n\nIn attached files, the source is given in square brackets above each section. Copy it word for word after every statement from that section. Never make up sources. If something is not in the files, say so."
+    : ""
+}${
   canSearch
     ? "\n\nIf the user asks about something that may be regulated or known in the company, first search with search_company_knowledge and answer only from the results. If no result fits, say that you found nothing about it in company knowledge. For general knowledge, translations and texts you do not search."
     : ""
@@ -45,29 +51,25 @@ export const tools = [
   }),
 ];
 
-/**
- * Translates a tool call into text that is streamed and stored like any answer:
- * <document title="…">Markdown</document> or <table title="…">Markdown table</table>
- *
- * Receives the call piece by piece and returns only what is new each time.
- */
-export function documentWriter(toolName: string) {
-  const tag = toolName.endsWith("table") ? "table" : "document";
+/** Turns the call of a tool into a file that grows in the chat. Receives the call piece by piece and returns what is new each time. */
+export function documentWriter(toolName: string, id: string) {
+  const kind = toolName.endsWith("table") ? "table" : "document";
   let json = "";
   let written = "";
 
-  return (piece: string, isLast = false) => {
+  return (piece: string, isLast = false): AnswerEvent[] => {
     json += piece;
     const args = parsePartialJsonObject(json) as any;
     const isReady = (field: string) => isLast || (args && getPartialJsonObjectFieldState(args, [field]) === "complete");
-    if (!isReady("title") || (!isLast && !(tag === "table" ? args.rows : args.content))) return "";
+    // Everything before the rows has to be final, because what was sent cannot be taken back.
+    if (!isReady("title") || (!isLast && !(kind === "table" ? args.rows && isReady("columns") : args.content))) return [];
+    if (!(kind === "table" ? args?.columns : args?.content)) return [];
 
-    const title = String(args?.title ?? "Document").replace(/["<>\n]/g, "");
-    const content = tag === "table" ? toTable(args, isReady("rows"), isLast) : String(args?.content ?? "");
-    const next = `\n\n<${tag} title="${title}">\n${content}${isLast ? `\n</${tag}>\n\n` : ""}`;
-    const added = next.slice(written.length);
+    const title = String(args?.title ?? "").replace(/\s+/g, " ").trim() || (kind === "table" ? "Table" : "Document");
+    const next = kind === "table" ? toTable(args, isReady("rows"), isLast) : String(args?.content ?? "");
+    const add = next.slice(written.length);
     written = next;
-    return added;
+    return add || isLast ? [{ type: "file", id, kind, title, add, isDone: isLast }] : [];
   };
 }
 
@@ -80,23 +82,12 @@ export function toResult(passages: Passage[]) {
 
 const sourceOf = ({ name, place }: Passage) => `[${name}${place && `, ${place}`}]`;
 
-/** Records in the answer what was searched for and found: <search words="…">[{"id":…,"name":…,"places":[…]}]</search> */
-export function searchNote(words: string, passages: Passage[]) {
-  const ids = [...new Set(passages.map((p) => p.id))];
-  const found = ids.map((id) => {
+/** The files behind the results, each with all its places. */
+export function toFiles(passages: Passage[]): FoundFile[] {
+  return [...new Set(passages.map((p) => p.id))].map((id) => {
     const inFile = passages.filter((p) => p.id === id);
     return { id, name: inFile[0]!.name, places: [...new Set(inFile.map((p) => p.place))] };
   });
-  return note("search", words, found);
-}
-
-/** The same for the web: <websearch words="…">[{"title":…,"url":…}]</websearch>. The order matches [Web 1], [Web 2] and so on. */
-export const webNote = (query: string, pages: Page[]) => note("websearch", query, pages.map(({ title, url }) => ({ title, url })));
-
-function note(tag: string, words: string, found: object[]) {
-  // No < or > in the content, otherwise a name could end the tag.
-  const json = JSON.stringify(found).replaceAll("<", "\\u003c").replaceAll(">", "\\u003e");
-  return `\n\n<${tag} words="${words.replace(/["<>\n]/g, " ").trim()}">${json}</${tag}>\n\n`;
 }
 
 /** Creates the search query. The model only sees typed questions here, never files or company knowledge. */

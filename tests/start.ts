@@ -32,22 +32,20 @@ More in the [full quote](quote.pdf, Page 1 and 2).
 const sum = 1 + 2;
 \`\`\`
 
-<document title="Minutes">
-# Meeting
-
-Everyone was there.
-</document>
-
-<table title="Costs">
-| Item | Amount |
-|---|---|
-| Rent | 1200 |
-| Electricity | 300 |
-</table>
-
 End of the answer.`;
 
+const createFile = (index: number, name: string, args: object) => ({ tool_calls: [{ index, id: `file${index}`, type: "function", function: { name, arguments: JSON.stringify(args) } }] });
+const FILES = [
+  createFile(0, "create_document", { title: "Minutes", content: "# Meeting\n\nEveryone was there." }),
+  createFile(1, "create_table", { title: "Costs", columns: ["Item", "Amount"], rows: [["Rent", "1200"], ["Electricity", "300"]], totals: [] }),
+];
+
 const model: RequestListener = async (request, response) => {
+  if (request.url === "/v1/models") {
+    response.setHeader("Content-Type", "application/json");
+    return response.end(JSON.stringify({ data: [{ id: "test" }, { id: "second-model" }, { id: "test" }] }));
+  }
+  if (request.url !== "/v1/chat/completions") return response.writeHead(404).end();
   let text = "";
   for await (const chunk of request) text += chunk;
   const body = JSON.parse(text);
@@ -63,11 +61,13 @@ const model: RequestListener = async (request, response) => {
   const question = JSON.stringify(body.messages.at(-1));
   const isSlow = question.includes("SLOWLY");
   const deltas = wantsSearch
-    ? [{ tool_calls: [{ index: 0, id: "1", type: "function", function: { name: "search_company_knowledge", arguments: '{"search_terms":"vacation days"}' } }] }]
+    ? [{ tool_calls: [{ index: 0, id: "1", type: "function", extra_content: { signature: "signed" }, function: { name: "search_company_knowledge", arguments: '{"search_terms":"vacation days"}' } }] }]
     : isSlow
       ? Array.from({ length: 200 }, (_, i) => ({ content: `word${i} ` }))
       : question.includes("EVERYTHING")
-        ? [{ content: RICH }]
+        ? [{ content: RICH }, ...FILES]
+        : question.includes("PONDER")
+          ? [{ reasoning_content: "First I count the legs." }, { content: "It is a spider." }]
         : [{ content: "This is " }, { content: "the answer." }];
   response.setHeader("Content-Type", "text/event-stream");
   for (const delta of deltas) {
@@ -87,6 +87,48 @@ const webSearch: RequestListener = (request, response) => {
   response.setHeader("Content-Type", "application/json");
   response.end(JSON.stringify({ results }));
 };
+
+/** A cloud provider that wants a key, describes its models like OpenRouter, and has one model without tools. */
+export async function startProvider() {
+  const received: { path: string; key?: string; body?: any }[] = [];
+  const provider = await listen(async (request, response) => {
+    let text = "";
+    for await (const chunk of request) text += chunk;
+    received.push({ path: request.url!, key: request.headers.authorization, body: text && JSON.parse(text) });
+    if (request.headers.authorization !== "Bearer secret-key") return response.writeHead(401).end("{}");
+    response.setHeader("Content-Type", "application/json");
+    if (request.url === "/v1/models") {
+      return response.end(JSON.stringify({ data: [
+        { id: "big", context_length: 200000, architecture: { input_modalities: ["text", "image"] }, supported_parameters: ["tools"] },
+        { id: "text-only", context_length: 32000, architecture: { input_modalities: ["text"] } },
+        { id: "searcher", type: "embeddings" },
+        { id: "text-embedding-3" },
+      ] }));
+    }
+    if (request.url !== "/v1/chat/completions") return response.writeHead(404).end("{}");
+    const { model, tools } = JSON.parse(text);
+    if (model === "text-only" && tools) return response.writeHead(400).end(JSON.stringify({ error: { message: "text-only does not support tools" } }));
+    if (model === "broke") return response.writeHead(429).end(JSON.stringify({ error: { message: "quota" } }));
+    response.setHeader("Content-Type", "text/event-stream");
+    // Repeats the name of the tool in every piece, as some providers do.
+    if (text.includes("REPEATED") && tools) {
+      const pieces = ['{"title":"List",', '"content":"One ', 'two"}'];
+      return response.end(pieces.map((part) => `data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "a", type: "function", function: { name: "create_document", arguments: part } }] } }] })}\n\n`).join("") + "data: [DONE]\n\n");
+    }
+    const piece = (delta: object, more = {}) => `data: ${JSON.stringify({ choices: [{ index: 0, delta }], ...more })}\n\n`;
+    // Thinking in both forms that exist: in a field of its own and, like Mistral, as a list.
+    if (text.includes("THINK")) {
+      return response.end(piece({ reasoning_content: "Hm. " }) + piece({ content: [{ type: "thinking", thinking: [{ type: "text", text: "Yes." }] }] }) + piece({ content: "Done." }, { usage: { prompt_tokens: 7, completion_tokens: 3 } }) + "data: [DONE]\n\n");
+    }
+    if (text.includes("SILENT")) return response.end("data: [DONE]\n\n");
+    if (text.includes("BREAK")) {
+      response.write(piece({ content: "Half " }));
+      return setTimeout(() => response.destroy(), 100);
+    }
+    response.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: `Answer from ${model}.` } }] })}\n\ndata: [DONE]\n\n`);
+  });
+  return { ...provider, received };
+}
 
 export async function start(settings: Record<string, string> = {}) {
   const data = await mkdtemp(join(tmpdir(), "own-gpt-test-"));
